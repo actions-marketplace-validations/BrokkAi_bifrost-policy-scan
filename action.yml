@@ -3,6 +3,21 @@ name: Bifrost Policy Scan
 # more, and this is the field it reads. The full exit-code contract -- 0 clean,
 # 1 a policy gate failure, 2 unreliable, and why unreliable must never be read
 # as clean -- lives in the README, which is the listing body.
+#
+# Exit codes, as SlopCop reads the same report (#8111):
+#   0  no finding crossed fail-on and every run gave a verdict. A run whose
+#      completion is Bifrost's own `inconclusive` verdict counts as one: it
+#      is advisory, listed as a ::warning:: and in the job summary, and never
+#      gates. SlopCop calls this `clean`.
+#   1  a finding crossed fail-on, or an orphaned suppression decision.
+#      Inconclusive runs are listed alongside and do not change the status.
+#   2  unreliable: the evaluation terminated, a report diagnostic is an error,
+#      report diagnostics were truncated, or a run reached no verdict (failed,
+#      unsupported, an explicitly requested not_run, or a proven_subset run
+#      with nothing to gate). SlopCop calls this `incomplete`.
+# `on-inconclusive: unreliable` restores the strict reading, in which an
+# inconclusive run exits 2. A policy's own `(on-unknown :verdict ...)`
+# declaration outranks the input.
 description: >-
   Run Bifrost static-analysis policies, upload SARIF to code scanning, and fail
   closed when a scan is unreliable.
@@ -19,13 +34,53 @@ inputs:
       install and uses a release or debug `bifrost` binary from the checkout,
       otherwise the `bifrost` already on PATH.
     required: false
-    default: v0.11.5
-  policy-packs:
-    description: Space-separated built-in pack IDs to run.
+    default: v0.17.4
+  packs-source:
+    description: >-
+      Trusted JSON source selection with repository, exact rules_version and
+      manifest_sha256 plus semantic_manifest_sha256. Optional inventory_url and inventory_sha256 select an
+      HTTPS archive mirror. Invalid explicit selections never fall back.
+      When empty and the scan needs host content, the action acquires the exact
+      public rules 0.15.0 and packs 0.14.0 descriptor pins. An empty value with
+      caller-prepared roots, or with only policy files, acquires nothing.
     required: false
-    default: bifrost.code-smells
+    default: ''
+  packs-token:
+    description: >-
+      Existing Actions secret with contents read on the selected private GitHub
+      repository. Used only during acquisition on trusted push/workflow_dispatch
+      events; prohibited on PRs. Content it authenticates is never saved to Actions
+      cache. When empty, the job's github.token authenticates GitHub API reads of a
+      source outside this repository, which can only be public.
+    required: false
+    default: ''
+  packs-cache:
+    description: Restore and save verified external content for this exact source and engine profile.
+    required: false
+    default: 'true'
+  packs-offline:
+    description: Require verified cached external content without network requests. A miss fails.
+    required: false
+    default: 'false'
+  policy-packs:
+    description: >-
+      Space-separated pack IDs from the selected host catalog to run. Leave unset
+      to run bifrost.code-smells, unless policy-ids or policy-categories is set;
+      then only those selectors run. An explicit value, including '', is used as
+      given and intersects with the other selectors.
+    required: false
+    # Sentinel, not a pack ID: an unset input and an explicit '' must differ.
+    # The "Resolve policy pack selection" step maps it. Keep the two in sync.
+    default: '<default>'
   policy-ids:
     description: Space-separated policy IDs to run.
+    required: false
+    default: ''
+  exclude-policy-ids:
+    description: >-
+      Space-separated built-in policy IDs to skip after the selection inputs
+      resolve. Each must be selected by them, and at least one policy must
+      remain. Excluded policies are recorded in the report evaluation context.
     required: false
     default: ''
   policy-categories:
@@ -40,15 +95,30 @@ inputs:
     description: 'Severity gate: never, finding, note, warning, or error.'
     required: false
     default: warning
+  on-inconclusive:
+    description: >-
+      What an inconclusive policy run does to the gate: pass (default) lists it
+      as a warning and never fails the job on it; unreliable fails the job with
+      exit 2, as Bifrost before v0.14.4 did.
+    required: false
+    default: pass
   diff-base:
     description: >-
       Git revision to diff against. When set, the same policies also evaluate
       that commit's content, every finding is classified new or persisting,
       and only new findings gate. Pass the pull request's base SHA for a
       changed-code-only gate. Requires a checkout deep enough to contain the
-      revision.
+      revision and its file contents: partial clones such as
+      `filter: blob:none` are not supported with diff-base, because base
+      files whose contents were never fetched are not compared.
     required: false
     default: ''
+  full-evaluation:
+    description: >-
+      Disable incremental policy evidence reuse and evaluate the full diff-base
+      request. Passes --no-incremental to Bifrost.
+    required: false
+    default: 'false'
   sarif-file:
     description: SARIF output path, relative to working-directory.
     required: false
@@ -70,7 +140,7 @@ inputs:
     required: false
     default: bifrost-policy
   cache:
-    description: Restore and save a dedicated analyzer cache, scoped to this working directory and exact build.
+    description: Restore and save the shared analyzer cache for this workspace and build; disabled for authenticated pack acquisition.
     required: false
     default: 'true'
   working-directory:
@@ -79,12 +149,21 @@ inputs:
     default: '.'
 
 outputs:
+  pack-selection-id:
+    description: Exact verified content selection identity; acquisition does not prove scan coverage.
+    value: ${{ steps.packs.outputs.selection-id }}
+  pack-cache-reused:
+    description: Whether verified extracted content was reused after rechecking all bytes.
+    value: ${{ steps.packs.outputs.cache-reused }}
   analyzer-cache-hit:
-    description: Whether the analyzer cache restored an exact entry (empty when caching is disabled).
-    value: ${{ steps.analyzer-cache.outputs.cache-hit }}
+    description: Whether a compatible analyzer cache snapshot was restored (empty when caching is disabled).
+    value: ${{ steps.analyzer-cache.outputs.cache-matched-key != '' }}
   exit-code:
     description: Raw bifrost policy exit code (0, 1, or 2).
     value: ${{ steps.run.outputs.exit-code }}
+  stderr-capture-code:
+    description: Status of stderr log creation and streaming capture (0 means retained successfully).
+    value: ${{ steps.run.outputs.stderr-capture-code }}
   sarif-file:
     description: Path of the SARIF report, relative to the checkout.
     value: ${{ steps.run.outputs.sarif-file }}
@@ -95,6 +174,17 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Clear previous scan output
+      id: scan-output
+      shell: bash
+      env:
+        WORKDIR: ${{ inputs.working-directory }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set -euo pipefail
+        cd "${WORKDIR}"
+        rm -f -- "${SARIF_FILE}" "${SARIF_FILE}.stderr.log"
+
     - name: Install bifrost
       id: install
       shell: bash
@@ -153,9 +243,150 @@ runs:
         # executable lives inside it, next to the license files.
         echo "bifrost_bin=${dir}/${stage}/${bin}" >> "${GITHUB_OUTPUT}"
 
+    - name: Resolve policy pack selection
+      id: policy-selection
+      shell: bash
+      env:
+        POLICY_PACKS: ${{ inputs.policy-packs }}
+        POLICY_IDS: ${{ inputs.policy-ids }}
+        POLICY_CATEGORIES: ${{ inputs.policy-categories }}
+      run: |
+        set -euo pipefail
+        packs="${POLICY_PACKS}"
+        # The default pack applies only when the caller left policy-packs unset
+        # and named no policy-ids or policy-categories. An explicit selector
+        # replaces the default pack instead of intersecting with it (#3845).
+        if [ "${packs}" = '<default>' ]; then
+          if [ -n "${POLICY_IDS}" ] || [ -n "${POLICY_CATEGORIES}" ]; then
+            packs=''
+          else
+            packs=bifrost.code-smells
+          fi
+        fi
+        echo "packs=${packs}" >> "${GITHUB_OUTPUT}"
+
+    - name: Resolve pack acquisition identity
+      id: pack-identity
+      shell: bash
+      env:
+        BIFROST_BIN: ${{ steps.install.outputs.bifrost_bin }}
+        PACK_SOURCE: ${{ inputs.packs-source }}
+        # scripts/release-dry-run.sh requires the engine this action installs
+        # to admit and acquire this pin, and check-open-pack-selection.sh to
+        # accept the result (pack-admission phase).
+        DEFAULT_PACK_SOURCE: '{"repository":"https://github.com/BrokkAi/bifrost-packs","rules_version":"0.15.0","manifest_sha256":"c286b91a04e0eb38f067a00d88a3508d8ce0259895fae75b8409a0e6e82009c5","semantic_manifest_sha256":"e88bda17ea9fac57137ee89b704d032dedd12ca3631633b0c682d94b18f99d75"}'
+        POLICY_ROOT: ${{ env.BIFROST_OPEN_POLICY_PACK_ROOT }}
+        SEMANTIC_ROOT: ${{ env.BIFROST_OPEN_SEMANTIC_PACK_BUNDLE }}
+        POLICY_PACKS: ${{ steps.policy-selection.outputs.packs }}
+        POLICY_IDS: ${{ inputs.policy-ids }}
+        POLICY_CATEGORIES: ${{ inputs.policy-categories }}
+        POLICY_FILES: ${{ inputs.policy-files }}
+      run: |
+        set -euo pipefail
+        state=$(mktemp -d "${RUNNER_TEMP}/bifrost-pack-action.XXXXXX")
+        echo "state=${state}" >> "$GITHUB_OUTPUT"
+        acquire=true
+        if [ -z "${PACK_SOURCE}" ] && { [ -n "${POLICY_ROOT}" ] || [ -n "${SEMANTIC_ROOT}" ]; }; then
+          if [ -z "${POLICY_ROOT}" ] || [ -z "${SEMANTIC_ROOT}" ]; then
+            echo '::error::Caller-prepared content requires both policy and semantic roots.'
+            exit 1
+          fi
+          acquire=false
+        elif [ -z "${PACK_SOURCE}" ] && [ -z "${POLICY_PACKS}" ] && [ -z "${POLICY_IDS}" ] && [ -z "${POLICY_CATEGORIES}" ] && [ -n "${POLICY_FILES}" ]; then
+          acquire=false
+        fi
+        echo "acquire=${acquire}" >> "$GITHUB_OUTPUT"
+        if [ "${acquire}" = false ]; then
+          echo 'identity=' >> "$GITHUB_OUTPUT"
+          echo 'cache-path=' >> "$GITHUB_OUTPUT"
+          echo 'source=' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # Apply the public pin only after deciding to acquire: an empty input
+        # must still mean "no source" for the caller-prepared and file-only cases.
+        export PACK_SOURCE="${PACK_SOURCE:-${DEFAULT_PACK_SOURCE}}"
+        echo "source=${PACK_SOURCE}" >> "$GITHUB_OUTPUT"
+        cache_path="${RUNNER_TEMP}/bifrost-action-packs"
+        identity_json="$("${BIFROST_BIN}" prepare-open-packs --cache-dir "${cache_path}" --identity-only)"
+        identity="$(jq -er '.identity | select(test("^[0-9a-f]{64}$"))' <<<"${identity_json}")"
+        echo "identity=${identity}" >> "$GITHUB_OUTPUT"
+        echo "cache-path=${cache_path}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore pinned content cache
+      id: pack-cache
+      if: steps.pack-identity.outputs.acquire == 'true' && inputs.packs-cache == 'true' && inputs.packs-token == ''
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.pack-identity.outputs.cache-path }}
+        key: bifrost-action-packs-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pack-identity.outputs.identity }}-selection-pending
+        restore-keys: |
+          bifrost-action-packs-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pack-identity.outputs.identity }}-
+
+    - name: Acquire and reverify selected external content
+      id: packs
+      if: steps.pack-identity.outputs.acquire == 'true'
+      shell: bash
+      env:
+        PACK_TOKEN: ${{ inputs.packs-token }}
+        JOB_TOKEN: ${{ github.token }}
+        PACK_OFFLINE: ${{ inputs.packs-offline }}
+        PACK_SOURCE: ${{ steps.pack-identity.outputs.source }}
+        BIFROST_BIN: ${{ steps.install.outputs.bifrost_bin }}
+        CACHE_PATH: ${{ steps.pack-identity.outputs.cache-path }}
+        STATE_PATH: ${{ steps.pack-identity.outputs.state }}
+      run: |
+        set -euo pipefail
+        if [ -n "${PACK_TOKEN}" ] && [[ "${GITHUB_EVENT_NAME}" != push && "${GITHUB_EVENT_NAME}" != workflow_dispatch ]]; then
+          echo '::error::Private pack credentials require a trusted push or manually approved workflow.'
+          exit 1
+        fi
+        # Anonymous GitHub API reads share the runner IP's 60-an-hour quota,
+        # which PR scans exhausted (#6617). The job token lifts it on every
+        # event, PRs from forks included. It reads only this repository and
+        # public ones, so for a source outside this repository it authenticates
+        # public content only, which may still be cached. A mirror makes no API
+        # reads, and the engine refuses a token with one.
+        own_repository="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+        if [ -z "${PACK_TOKEN}" ] && [ "${GITHUB_SERVER_URL}" = https://github.com ] \
+          && jq -e --arg own "${own_repository}" \
+            '(has("inventory_url") | not) and (.repository | ascii_downcase) != ($own | ascii_downcase)' \
+            <<<"${PACK_SOURCE}" >/dev/null 2>&1; then
+          export PACK_TOKEN="${JOB_TOKEN}"
+        fi
+        if [ "${PACK_OFFLINE}" = true ]; then export BIFROST_OPEN_PACKS_OFFLINE=1; fi
+        receipt="${STATE_PATH}/receipt.json"
+        env_file="${STATE_PATH}/environment.json"
+        if ! "${BIFROST_BIN}" prepare-open-packs --cache-dir "${CACHE_PATH}" --receipt-path "${receipt}" --env-path "${env_file}"; then
+          # Name the receipt's message, not only its class: older engines print
+          # only the class, and "unavailable" alone hid a rate limit (#6617).
+          jq -r '"::error::Open-pack acquisition failed: \(.failure.class) (\(.failure.message))"
+            | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A")' "${receipt}" \
+            || echo '::error::Open-pack acquisition failed without a readable receipt.'
+          exit 1
+        fi
+        # Accepts a qualified or compatible receipt whose releases all have
+        # verified integrity, names each rejection, and reports the
+        # qualification level in the job summary. The release dry run runs the
+        # same check on DEFAULT_PACK_SOURCE (#7497).
+        qualification="${STATE_PATH}/qualification.json"
+        bash "${GITHUB_ACTION_PATH}/check-open-pack-selection.sh" "${receipt}" "${env_file}" "${qualification}"
+        echo "qualification=$(jq -c . "${qualification}")" >> "${GITHUB_OUTPUT}"
+        echo "selection-id=$(jq -er '.selection.selection_id' "${receipt}")" >> "${GITHUB_OUTPUT}"
+        echo "cache-reused=$(jq -er '.selection.cache_reused' "${receipt}")" >> "${GITHUB_OUTPUT}"
+        echo "policy-root=$(jq -er '.BIFROST_OPEN_POLICY_PACK_ROOT' "${env_file}")" >> "${GITHUB_OUTPUT}"
+        echo "semantic-bundle=$(jq -r '.BIFROST_OPEN_SEMANTIC_PACK_BUNDLE // empty' "${env_file}")" >> "${GITHUB_OUTPUT}"
+        echo "semantic-cache=$(jq -er '.BIFROST_SEMANTIC_PACK_CACHE_ROOT' "${env_file}")" >> "${GITHUB_OUTPUT}"
+
+    - name: Save verified selected content cache
+      if: steps.packs.outputs.selection-id != '' && inputs.packs-cache == 'true' && inputs.packs-token == '' && inputs.packs-offline != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.pack-identity.outputs.cache-path }}
+        key: bifrost-action-packs-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pack-identity.outputs.identity }}-${{ steps.packs.outputs.selection-id }}
+
     - name: Resolve analyzer cache identity
       id: analyzer-cache-identity
-      if: inputs.cache == 'true'
+      if: inputs.cache == 'true' && inputs.packs-token == ''
       shell: bash
       env:
         BIFROST_BIN: ${{ steps.install.outputs.bifrost_bin }}
@@ -174,91 +405,216 @@ runs:
           workspace_key=$(printf '%s' "${WORKDIR}" | shasum -a 256 | cut -d ' ' -f 1)
         fi
         echo "workspace-key=${workspace_key}" >> "${GITHUB_OUTPUT}"
-        # The cached path participates in GitHub's cache version: keep it
-        # workspace-relative and stable across invocations and runner locations.
-        # Scope this action-owned root by the build and selected workspace.
-        cache_path=".bifrost/cache/policy-action/${identity}/${workspace_key}"
-        mkdir -p "${GITHUB_WORKSPACE}/${cache_path}"
+        # Resolve the selected workspace inside the checkout before deriving
+        # Bifrost's standard primary-repository cache directory. The GitHub
+        # cache path must stay inside the checkout.
+        workspace_path="${GITHUB_WORKSPACE}/${WORKDIR}"
+        workspace_real=$(cd "${workspace_path}" && pwd -P)
+        checkout_real=$(cd "${GITHUB_WORKSPACE}" && pwd -P)
+        case "${workspace_real}/" in
+          "${checkout_real}/"*) ;;
+          *) echo "::error::working-directory resolves outside GITHUB_WORKSPACE: ${WORKDIR}"; exit 1 ;;
+        esac
+        repo_root=$(git -C "${workspace_real}" rev-parse --show-toplevel)
+        repo_root=$(cd "${repo_root}" && pwd -P)
+        git_dir=$(git -C "${workspace_real}" rev-parse --absolute-git-dir)
+        common_dir=$(git -C "${workspace_real}" rev-parse --path-format=absolute --git-common-dir)
+        if [ "${git_dir}" != "${common_dir}" ] && [ "$(basename "${common_dir}")" = .git ]; then
+          # Match Bifrost's linked-worktree resolver: common_dir is the
+          # primary checkout's .git directory, whose parent owns the cache.
+          repo_root=$(cd "$(dirname "${common_dir}")" && pwd -P)
+        fi
+        case "${repo_root}/" in
+          "${checkout_real}/"*) ;;
+          *) echo "::error::primary Git repository root resolves outside GITHUB_WORKSPACE: ${repo_root}"; exit 1 ;;
+        esac
+        relative_repo=${repo_root#"${checkout_real}"/}
+        if [ "${repo_root}" = "${checkout_real}" ]; then relative_repo=.; fi
+        if [ "${relative_repo}" = . ]; then
+          cache_path=".bifrost/cache"
+        else
+          cache_path="${relative_repo}/.bifrost/cache"
+        fi
+        cache_nonce="$(date +%s)-${RANDOM}-$$"
+        echo "cache-nonce=${cache_nonce}" >> "${GITHUB_OUTPUT}"
+        mkdir -p "${repo_root}/.bifrost/cache"
         echo "cache-path=${cache_path}" >> "${GITHUB_OUTPUT}"
-        echo "cache-root=${GITHUB_WORKSPACE}/${cache_path}" >> "${GITHUB_OUTPUT}"
+        echo "cache-root=${repo_root}/.bifrost/cache" >> "${GITHUB_OUTPUT}"
 
     - name: Restore analyzer cache
       id: analyzer-cache
-      if: inputs.cache == 'true'
+      if: inputs.cache == 'true' && inputs.packs-token == ''
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ steps.analyzer-cache-identity.outputs.cache-path }}
-        key: bifrost-policy-cache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ steps.analyzer-cache-identity.outputs.value }}-${{ steps.analyzer-cache-identity.outputs.workspace-key }}
+        key: bifrost-policy-cache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ steps.analyzer-cache-identity.outputs.value }}-${{ steps.analyzer-cache-identity.outputs.workspace-key }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.analyzer-cache-identity.outputs.cache-nonce }}
+        restore-keys: |
+          bifrost-policy-cache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ steps.analyzer-cache-identity.outputs.value }}-${{ steps.analyzer-cache-identity.outputs.workspace-key }}-
 
     - name: Run policies
       id: run
       shell: bash
       env:
+        SELECTED_POLICY_ROOT: ${{ steps.packs.outputs.policy-root }}
+        SELECTED_SEMANTIC_BUNDLE: ${{ steps.packs.outputs.semantic-bundle }}
+        SELECTED_SEMANTIC_CACHE: ${{ steps.packs.outputs.semantic-cache }}
         WORKDIR: ${{ inputs.working-directory }}
         SARIF_FILE: ${{ inputs.sarif-file }}
         FAIL_ON: ${{ inputs.fail-on }}
-        POLICY_PACKS: ${{ inputs.policy-packs }}
+        ON_INCONCLUSIVE: ${{ inputs.on-inconclusive }}
+        POLICY_PACKS: ${{ steps.policy-selection.outputs.packs }}
         POLICY_IDS: ${{ inputs.policy-ids }}
+        EXCLUDE_POLICY_IDS: ${{ inputs.exclude-policy-ids }}
         POLICY_CATEGORIES: ${{ inputs.policy-categories }}
         POLICY_FILES: ${{ inputs.policy-files }}
         DIFF_BASE: ${{ inputs.diff-base }}
-        MANAGED_CACHE: ${{ inputs.cache }}
+        FULL_EVALUATION: ${{ inputs.full-evaluation }}
+        MANAGED_CACHE: ${{ inputs.cache == 'true' && inputs.packs-token == '' }}
         MANAGED_CACHE_ROOT: ${{ steps.analyzer-cache-identity.outputs.cache-root }}
         POLICY_TIMINGS: ${{ inputs.policy-timings }}
         BIFROST_BIN: ${{ steps.install.outputs.bifrost_bin }}
       run: |
         set -euo pipefail
         cd "${WORKDIR}"
+        if [ -n "${SELECTED_POLICY_ROOT:-}" ]; then
+          export BIFROST_OPEN_POLICY_PACK_ROOT="${SELECTED_POLICY_ROOT}"
+          export BIFROST_OPEN_SEMANTIC_PACK_BUNDLE="${SELECTED_SEMANTIC_BUNDLE}"
+          export BIFROST_SEMANTIC_PACK_CACHE_ROOT="${SELECTED_SEMANTIC_CACHE}"
+        fi
         if [ "${MANAGED_CACHE:-false}" = true ]; then
-          export BIFROST_CACHE_ROOT="${MANAGED_CACHE_ROOT}"
-          # Avoid the default repository child hash changing with the runner's
-          # absolute checkout path. The action key already scopes this workspace.
-          export BIFROST_CACHE_DIR="${MANAGED_CACHE_ROOT}/analyzer"
+          unset BIFROST_CACHE_ROOT
+          # This is the standard repository cache directory used by CLI and
+          # MCP. The action key partitions the GitHub archive, not Bifrost's
+          # analyzer store or evidence keys.
+          export BIFROST_CACHE_DIR="${MANAGED_CACHE_ROOT}"
         fi
         args=(--root . --format sarif --output "${SARIF_FILE}" --fail-on "${FAIL_ON}")
         for p in ${POLICY_PACKS}; do args+=(--policy-pack "${p}"); done
         for p in ${POLICY_IDS}; do args+=(--policy-id "${p}"); done
+        for p in ${EXCLUDE_POLICY_IDS}; do args+=(--exclude-policy-id "${p}"); done
         for p in ${POLICY_CATEGORIES}; do args+=(--policy-category "${p}"); done
         for p in ${POLICY_FILES}; do args+=(--policy-file "${p}"); done
         if [ -n "${DIFF_BASE}" ]; then args+=(--diff-base "${DIFF_BASE}"); fi
+        # pass is the engine default, so it is passed only when it differs:
+        # a pinned engine older than the flag then still runs.
+        case "${ON_INCONCLUSIVE:-pass}" in
+          pass) ;;
+          unreliable) args+=(--on-inconclusive unreliable) ;;
+          *) echo "::error::on-inconclusive must be pass or unreliable, not '${ON_INCONCLUSIVE}'."; exit 1 ;;
+        esac
+        if [ "${FULL_EVALUATION:-false}" = true ]; then args+=(--no-incremental); fi
         if [ "${POLICY_TIMINGS:-false}" = true ]; then args+=(--policy-timings); fi
+        stderr_file="${SARIF_FILE}.stderr.log"
+        stderr_path="${WORKDIR}/${stderr_file}"
+        # Publish the deterministic log path before starting the analyzer so
+        # later always() steps can attempt retention after cancellation.
+        echo "stderr-file=${stderr_path}" >> "${GITHUB_OUTPUT}"
         set +e
-        if [ "${POLICY_TIMINGS:-false}" = true ]; then
-          # Capture stderr without a pipeline so the analyzer status is exact.
-          "${BIFROST_BIN}" "${args[@]}" 2> "${SARIF_FILE}.stderr.log"
-          code=$?
-          cat "${SARIF_FILE}.stderr.log" >&2
-          echo "stderr-file=${WORKDIR}/${SARIF_FILE}.stderr.log" >> "${GITHUB_OUTPUT}"
+        if : > "${stderr_file}"; then
+          # Save the original stdout, route analyzer stderr through tee, and
+          # restore analyzer stdout directly to the runner. PIPESTATUS records
+          # both the exact analyzer result and tee's complete drain/write result.
+          exec 3>&1
+          "${BIFROST_BIN}" "${args[@]}" 4>&1 1>&3 2>&4 4>&- | tee -a "${stderr_file}" >&2
+          pipeline_status=("${PIPESTATUS[@]}")
+          exec 3>&-
+          code=${pipeline_status[0]}
+          stderr_capture_code=${pipeline_status[1]}
         else
+          # A capture-file setup failure must not prevent the policy gate from
+          # running or hide its status; stderr still streams directly to the log.
+          echo "::error::Unable to create the Bifrost policy stderr log at ${stderr_path}; streaming stderr without file retention."
           "${BIFROST_BIN}" "${args[@]}"
           code=$?
+          stderr_capture_code=1
         fi
         set -e
         echo "exit-code=${code}" >> "${GITHUB_OUTPUT}"
+        echo "stderr-capture-code=${stderr_capture_code}" >> "${GITHUB_OUTPUT}"
         echo "sarif-file=${WORKDIR}/${SARIF_FILE}" >> "${GITHUB_OUTPUT}"
         if [ -f "${SARIF_FILE}" ]; then
           echo "has-sarif=true" >> "${GITHUB_OUTPUT}"
+          has_sarif=true
         else
           echo "has-sarif=false" >> "${GITHUB_OUTPUT}"
+          has_sarif=false
+        fi
+        if [ "${stderr_capture_code}" -ne 0 ]; then
+          echo "::error::Bifrost policy stderr capture or drain failed with status ${stderr_capture_code}; analyzer exit status was ${code}."
+          exit 1
         fi
 
-    # Save after the analyzer exits, even when its policy gate will fail. Never
-    # restore another producer's build identity as a cache fallback.
+    - name: Qualify analyzer cache snapshot
+      id: analyzer-cache-qualification
+      if: always() && inputs.cache == 'true' && inputs.packs-token == ''
+      shell: bash
+      env:
+        CODE: ${{ steps.run.outputs.exit-code }}
+        STDERR_CAPTURE_CODE: ${{ steps.run.outputs.stderr-capture-code }}
+        SARIF_PATH: ${{ steps.run.outputs.sarif-file }}
+        DIFF_BASE: ${{ inputs.diff-base }}
+      run: |
+        set -euo pipefail
+        echo "eligible=false" >> "${GITHUB_OUTPUT}"
+        case "${CODE:-}" in 0|1) ;; *) exit 0 ;; esac
+        if [ "${STDERR_CAPTURE_CODE:-1}" != 0 ] || [ ! -f "${SARIF_PATH:-}" ]; then exit 0; fi
+        if jq -e '
+          .version == "2.1.0"
+          and (.runs | type == "array" and length > 0)
+          and all(.runs[];
+            type == "object"
+            and (.results | type == "array")
+            and all(.results[]; type == "object")
+            and (.invocations | type == "array" and length > 0)
+            and all(.invocations[];
+              type == "object"
+              and .executionSuccessful == true
+              and (.exitCode == 0 or .exitCode == 1)
+              and all((.toolExecutionNotifications // [])[];
+                (.descriptor.id // "") as $id
+                | ($id != "BIFROST_POLICY_INCONCLUSIVE"
+                  and $id != "BIFROST_POLICY_UNSUPPORTED"
+                  and $id != "BIFROST_POLICY_FAILED")
+              )
+            )
+            and (.properties | type == "object")
+            and (.properties["bifrost.policyRuns"] | type == "array")
+            and all(.properties["bifrost.policyRuns"][];
+              .completion.type == "complete"
+            )
+            and (.properties["bifrost.reportDiagnostics"] | type == "array")
+            and all(.properties["bifrost.reportDiagnostics"][]; .severity != "error")
+            and (.properties["bifrost.reportDiagnosticsTruncated"] == false)
+            and (.properties["bifrost.execution"] | has("termination") and .termination == null)
+            and ($diff_base == "" or (
+              (.properties["bifrost.diffBaseline"] | type == "object")
+              and .properties["bifrost.diffBaseline"].degraded == false
+            ))
+          )
+        ' --arg diff_base "${DIFF_BASE}" "${SARIF_PATH}" >/dev/null; then
+          echo "eligible=true" >> "${GITHUB_OUTPUT}"
+        fi
+
+    # Save a fresh immutable snapshot after each exhaustive scan, including a
+    # policy-gate failure. Restore prefixes still require exact build/workspace
+    # identity, and incomplete scans never publish a snapshot.
     - name: Save analyzer cache
-      if: always() && inputs.cache == 'true' && steps.analyzer-cache.outputs.cache-hit != 'true' && steps.run.outputs.has-sarif == 'true'
+      if: always() && inputs.cache == 'true' && inputs.packs-token == '' && steps.analyzer-cache-qualification.outputs.eligible == 'true'
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ steps.analyzer-cache-identity.outputs.cache-path }}
         key: ${{ steps.analyzer-cache.outputs.cache-primary-key }}
 
-    - name: Retain SARIF report
-      if: always() && inputs.artifact-name != '' && steps.run.outputs.has-sarif == 'true'
+    - name: Retain SARIF report and diagnostics
+      if: always() && inputs.artifact-name != '' && steps.scan-output.outcome == 'success'
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
       with:
         name: ${{ inputs.artifact-name }}
+        # Resolve paths from inputs so the partial stderr log remains eligible
+        # even when cancellation prevents the Run policies outputs from settling.
         path: |
-          ${{ steps.run.outputs.sarif-file }}
-          ${{ steps.run.outputs.stderr-file }}
+          ${{ inputs.working-directory }}/${{ inputs.sarif-file }}
+          ${{ inputs.working-directory }}/${{ inputs.sarif-file }}.stderr.log
         if-no-files-found: error
 
     - name: Summarize policy execution
@@ -292,10 +648,14 @@ runs:
         GH_TOKEN: ${{ github.token }}
         SARIF_PATH: ${{ steps.run.outputs.sarif-file }}
         CATEGORY: ${{ inputs.category }}
+        PACK_QUALIFICATION: ${{ steps.packs.outputs.qualification }}
       run: |
         set -euo pipefail
         categorized="${RUNNER_TEMP}/bifrost-categorized.sarif"
-        jq --arg category "${CATEGORY}" '
+        # The uploaded runs record the acquired content's qualification, so a
+        # code-scanning consumer can tell a compatible selection from a fully
+        # qualified one. Caller-prepared content has no receipt to record.
+        jq --arg category "${CATEGORY}" --arg qualification "${PACK_QUALIFICATION}" '
           .runs |= map(
             if (.automationDetails // {} | has("id") | not)
             then .automationDetails = ((.automationDetails // {}) + {
@@ -303,6 +663,9 @@ runs:
             })
             else .
             end
+            | if $qualification == "" then .
+              else .properties["bifrost.packSelection"] = ($qualification | fromjson)
+              end
           )
         ' "${SARIF_PATH}" > "${categorized}"
         # The payload can exceed the kernel argv limit, so it travels as a
@@ -327,10 +690,19 @@ runs:
         FAIL_ON: ${{ inputs.fail-on }}
         DIFF_BASE: ${{ inputs.diff-base }}
         SARIF_PATH: ${{ steps.run.outputs.sarif-file }}
+        STDERR_PATH: ${{ steps.run.outputs.stderr-file }}
       run: |
         set -euo pipefail
         if [ ! -f "${SARIF_PATH}" ]; then
-          echo "::error::Bifrost policy scan did not emit a SARIF report at ${SARIF_PATH}."
+          # bifrost writes no SARIF when it rejects the selection before a scan,
+          # for example when policy-packs, policy-ids and policy-categories
+          # intersect to nothing. Its stderr names the selectors.
+          if [ -s "${STDERR_PATH:-}" ]; then
+            echo "::group::Bifrost stderr (no SARIF report was written)"
+            cat "${STDERR_PATH}"
+            echo "::endgroup::"
+          fi
+          echo "::error::Bifrost policy scan did not emit a SARIF report at ${SARIF_PATH} (bifrost exit status ${CODE:-unknown}). The stderr above names the cause."
           exit 1
         fi
         if ! command -v jq >/dev/null 2>&1; then
@@ -352,17 +724,50 @@ runs:
           echo "::error::invalid SARIF report at ${SARIF_PATH}; expected a SARIF 2.1.0 object with runs and result arrays."
           exit 1
         fi
+        # Inconclusive runs are advisory under status 0 and 1, never hidden:
+        # each is a warning annotation and a job-summary row.
+        list_inconclusive() {
+          local inconclusive
+          if ! inconclusive=$(jq -r '
+            .runs[].properties["bifrost.policyRuns"][]?
+            | select(.completion.type == "inconclusive")
+            | "\(.policy_id // "unknown")\t\((.completion.reasons // []) | join(", "))"
+          ' "${SARIF_PATH}"); then
+            echo "::error::unable to extract inconclusive policy runs from ${SARIF_PATH}."
+            exit 1
+          fi
+          [ -n "${inconclusive}" ] || return 0
+          {
+            echo "### Bifrost: inconclusive policies (advisory)"
+            echo
+            echo "These policies ran and could not prove there is nothing more to find. They do not gate this job."
+            echo
+            echo "| Policy | Reasons |"
+            echo "| --- | --- |"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          while IFS=$'\t' read -r policy reasons; do
+            echo "::warning::Bifrost policy ${policy} was inconclusive (${reasons}). It is advisory and does not gate this job."
+            echo "| \`${policy}\` | ${reasons} |" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          done <<< "${inconclusive}"
+        }
         case "${CODE}" in
           0)
             if ! jq -e '
-              all(.runs[]; all(.invocations[]; .executionSuccessful == true))
+              all(.runs[];
+                all(.invocations[]; .executionSuccessful == true)
+                and (.properties["bifrost.policyRuns"] | type == "array" and length > 0)
+                and all(.properties["bifrost.policyRuns"][];
+                  .completion.type == "complete" or .completion.type == "proven_by_summary"
+                  or .completion.type == "inconclusive"))
             ' "${SARIF_PATH}" >/dev/null; then
-              echo "::error::Bifrost returned clean status 0 but the SARIF report contains an unsuccessful invocation."
+              echo "::error::Bifrost returned clean status 0 but SARIF lacks successful completed policy execution."
               exit 1
             fi
+            list_inconclusive
             echo "Bifrost policy scan is clean."
             ;;
           1)
+            list_inconclusive
             echo "::group::Bifrost policy gate causes"
             if ! causes=$(jq -r --arg fail_on "${FAIL_ON}" '
               def severity:
